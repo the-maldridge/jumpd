@@ -23,6 +23,13 @@ const (
 	// Limits on what one logged in user can consume.
 	maxConnsPerUser    = 32
 	maxForwardsPerConn = 16
+	// A client is asked for a sign of life every aliveInterval, and dropped
+	// if it has not answered within aliveTimeout.
+	aliveInterval = 30 * time.Second
+	aliveTimeout  = time.Minute
+	// drainTimeout is how long data already received from a client has to
+	// reach the destination once its channel has closed.
+	drainTimeout = 10 * time.Second
 )
 
 // Policy decides who may log in and where they may connect.
@@ -43,6 +50,9 @@ type Server struct {
 	maxConns    int // per user
 	maxForwards int // per connection
 
+	aliveInterval time.Duration
+	aliveTimeout  time.Duration
+
 	mu    sync.Mutex
 	conns map[string]int // logged in connections by user
 }
@@ -50,12 +60,14 @@ type Server struct {
 // New returns a server that admits and forwards only as policy allows.
 func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 	s := &Server{
-		policy:      policy,
-		log:         log,
-		pending:     pending{total: maxPending, perSource: maxPendingPerSource},
-		maxConns:    maxConnsPerUser,
-		maxForwards: maxForwardsPerConn,
-		conns:       map[string]int{},
+		policy:        policy,
+		log:           log,
+		pending:       pending{total: maxPending, perSource: maxPendingPerSource},
+		maxConns:      maxConnsPerUser,
+		maxForwards:   maxForwardsPerConn,
+		aliveInterval: aliveInterval,
+		aliveTimeout:  aliveTimeout,
+		conns:         map[string]int{},
 	}
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 6,
@@ -126,6 +138,9 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 
 	// Discarding global requests refuses remote (-R) forwarding.
 	go ssh.DiscardRequests(reqs)
+	gone := make(chan struct{})
+	defer close(gone)
+	go s.keepAlive(conn, gone, log)
 	forwards := make(chan struct{}, s.maxForwards)
 	for nc := range chans {
 		// Refusing every other channel type rules out shells, exec and sftp.
@@ -141,6 +156,38 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 			}()
 		default:
 			_ = nc.Reject(ssh.ResourceShortage, "too many forwards")
+		}
+	}
+}
+
+// keepAlive closes conn if the client stops answering, which frees what a
+// client that vanished without closing its connection would otherwise hold.
+func (s *Server) keepAlive(conn ssh.Conn, gone <-chan struct{}, log *slog.Logger) {
+	tick := time.NewTicker(s.aliveInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-gone:
+			return
+		case <-tick.C:
+		}
+		reply := make(chan error, 1)
+		go func() {
+			// Any reply will do, including a refusal.
+			_, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
+			reply <- err
+		}()
+		select {
+		case <-gone:
+			return
+		case err := <-reply:
+			if err != nil {
+				return
+			}
+		case <-time.After(s.aliveTimeout):
+			log.Info("client stopped responding")
+			_ = conn.Close()
+			return
 		}
 	}
 }
@@ -192,10 +239,20 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 		return
 	}
 	defer ch.Close()
-	go ssh.DiscardRequests(reqs)
 	log.Info("forwarding", "dest", dest)
 
 	done := make(chan struct{})
+	// The requests end when the channel closes, including when the whole
+	// connection is lost. The destination has to be closed then, or one that
+	// never sends or hangs up would be held open for good.
+	go func() {
+		ssh.DiscardRequests(reqs)
+		select {
+		case <-done:
+		case <-time.After(drainTimeout):
+		}
+		_ = conn.Close()
+	}()
 	go func() {
 		defer close(done)
 		// Copy and close errors are how either side hanging up looks, so

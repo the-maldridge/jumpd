@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -19,6 +20,9 @@ const (
 	// Limits on connections that have not yet logged in.
 	maxPending          = 128
 	maxPendingPerSource = 10
+	// Limits on what one logged in user can consume.
+	maxConnsPerUser    = 32
+	maxForwardsPerConn = 16
 )
 
 // Policy decides who may log in and where they may connect.
@@ -35,14 +39,23 @@ type Server struct {
 	policy  Policy
 	log     *slog.Logger
 	pending pending
+
+	maxConns    int // per user
+	maxForwards int // per connection
+
+	mu    sync.Mutex
+	conns map[string]int // logged in connections by user
 }
 
 // New returns a server that admits and forwards only as policy allows.
 func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 	s := &Server{
-		policy:  policy,
-		log:     log,
-		pending: pending{total: maxPending, perSource: maxPendingPerSource},
+		policy:      policy,
+		log:         log,
+		pending:     pending{total: maxPending, perSource: maxPendingPerSource},
+		maxConns:    maxConnsPerUser,
+		maxForwards: maxForwardsPerConn,
+		conns:       map[string]int{},
 	}
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 6,
@@ -104,18 +117,49 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		log.Warn("clear login deadline", "err", err)
 		return
 	}
+	if !s.acquire(conn.User()) {
+		log.Warn("too many connections for user", "limit", s.maxConns)
+		return
+	}
+	defer s.release(conn.User())
 	log.Info("login", "key", conn.Permissions.Extensions["fp"])
 
 	// Discarding global requests refuses remote (-R) forwarding.
 	go ssh.DiscardRequests(reqs)
+	forwards := make(chan struct{}, s.maxForwards)
 	for nc := range chans {
 		// Refusing every other channel type rules out shells, exec and sftp.
 		if nc.ChannelType() != "direct-tcpip" {
 			_ = nc.Reject(ssh.Prohibited, "forwarding only")
 			continue
 		}
-		go s.forward(conn.User(), nc, log)
+		select {
+		case forwards <- struct{}{}:
+			go func() {
+				defer func() { <-forwards }()
+				s.forward(conn.User(), nc, log)
+			}()
+		default:
+			_ = nc.Reject(ssh.ResourceShortage, "too many forwards")
+		}
 	}
+}
+
+// acquire counts a new connection against user, if they are under the limit.
+func (s *Server) acquire(user string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conns[user] >= s.maxConns {
+		return false
+	}
+	s.conns[user]++
+	return true
+}
+
+func (s *Server) release(user string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conns[user]--
 }
 
 // forward serves one direct-tcpip channel (RFC 4254 section 7.2).

@@ -131,6 +131,7 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		return
 	}
 	guarded.loggedIn.Store(true)
+	s.pending.trust(c.RemoteAddr())
 	log := s.log.With("from", c.RemoteAddr(), "user", conn.User())
 	if err := c.SetDeadline(time.Time{}); err != nil {
 		log.Warn("clear login deadline", "err", err)

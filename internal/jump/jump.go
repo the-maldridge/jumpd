@@ -3,6 +3,7 @@
 package jump
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -52,14 +53,23 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 	return s
 }
 
-// Serve accepts connections until l fails or is closed.
+// Serve accepts connections until l is closed. Other errors, such as running
+// out of file descriptors, pass with time, so they are retried with backoff.
 func (s *Server) Serve(l net.Listener) error {
 	pending := make(chan struct{}, maxPending)
+	var backoff time.Duration
 	for {
 		c, err := l.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return err
 		}
+		if err != nil {
+			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			s.log.Warn("accept failed, retrying", "err", err, "in", backoff)
+			time.Sleep(backoff)
+			continue
+		}
+		backoff = 0
 		select {
 		case pending <- struct{}{}:
 			go s.handle(c, pending)

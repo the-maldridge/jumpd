@@ -3,6 +3,7 @@
 package jump
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -124,7 +125,7 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 	conn, chans, reqs, err := ssh.NewServerConn(guarded, s.config)
 	loggedIn()
 	if err != nil {
-		s.log.Info("login failed", "from", c.RemoteAddr(), "err", err)
+		s.log.Info("login failed", "from", c.RemoteAddr(), "err", clip(err.Error()))
 		return
 	}
 	guarded.loggedIn.Store(true)
@@ -148,6 +149,12 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 	defer close(gone)
 	go s.keepAlive(conn, gone, log)
 	forwards := make(chan struct{}, s.maxForwards)
+	// The user's slot is held until the forwards have ended, so that
+	// reconnecting does not get around the limit on them.
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	defer running.Wait()
+	defer cancel()
 	for nc := range chans {
 		// Refusing every other channel type rules out shells, exec and sftp.
 		if nc.ChannelType() != "direct-tcpip" {
@@ -156,10 +163,10 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		}
 		select {
 		case forwards <- struct{}{}:
-			go func() {
+			running.Go(func() {
 				defer func() { <-forwards }()
-				s.forward(conn.User(), nc, log)
-			}()
+				s.forward(ctx, conn.User(), nc, log)
+			})
 		default:
 			_ = nc.Reject(ssh.ResourceShortage, "too many forwards")
 		}
@@ -226,8 +233,17 @@ func (s *Server) release(user string) {
 	s.conns[user]--
 }
 
+// clip bounds text that a client has had a say in, before it is logged.
+func clip(s string) string {
+	const limit = 256
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit] + "..."
+}
+
 // forward serves one direct-tcpip channel (RFC 4254 section 7.2).
-func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
+func (s *Server) forward(ctx context.Context, user string, nc ssh.NewChannel, log *slog.Logger) {
 	var req struct {
 		Host       string
 		Port       uint32
@@ -240,11 +256,12 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 	}
 	dest := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
 	if !s.policy.Allowed(user, dest) {
-		log.Info("destination refused", "dest", dest)
+		log.Info("destination refused", "dest", clip(dest))
 		_ = nc.Reject(ssh.Prohibited, "destination not allowed")
 		return
 	}
-	conn, err := net.DialTimeout("tcp", dest, dialTimeout)
+	dialer := net.Dialer{Timeout: dialTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		log.Warn("connect failed", "dest", dest, "err", err)
 		_ = nc.Reject(ssh.ConnectionFailed, "connect failed")
@@ -256,6 +273,9 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 		return
 	}
 	defer ch.Close()
+	// Nothing reads extended data on a forward, but the library would hold
+	// on to it until something did.
+	go func() { _, _ = io.Copy(io.Discard, ch.Stderr()) }()
 	log.Info("forwarding", "dest", dest)
 
 	done := make(chan struct{})
@@ -279,8 +299,11 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 			_ = tcp.CloseWrite()
 		}
 	}()
-	_, _ = io.Copy(ch, conn)
+	// If the destination has only finished sending, the client may still
+	// be uploading, so the channel stays open until that ends too.
+	if _, err := io.Copy(ch, conn); err != nil {
+		_ = ch.Close()
+	}
 	_ = ch.CloseWrite()
-	_ = ch.Close()
 	<-done
 }

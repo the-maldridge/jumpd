@@ -16,8 +16,9 @@ import (
 const (
 	loginTimeout = 30 * time.Second
 	dialTimeout  = 10 * time.Second
-	// maxPending caps connections that have not yet logged in.
-	maxPending = 32
+	// Limits on connections that have not yet logged in.
+	maxPending          = 128
+	maxPendingPerSource = 10
 )
 
 // Policy decides who may log in and where they may connect.
@@ -30,14 +31,19 @@ type Policy interface {
 
 // Server is a jump host.
 type Server struct {
-	config *ssh.ServerConfig
-	policy Policy
-	log    *slog.Logger
+	config  *ssh.ServerConfig
+	policy  Policy
+	log     *slog.Logger
+	pending pending
 }
 
 // New returns a server that admits and forwards only as policy allows.
 func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
-	s := &Server{policy: policy, log: log}
+	s := &Server{
+		policy:  policy,
+		log:     log,
+		pending: pending{total: maxPending, perSource: maxPendingPerSource},
+	}
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 6,
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -56,7 +62,6 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 // Serve accepts connections until l is closed. Other errors, such as running
 // out of file descriptors, pass with time, so they are retried with backoff.
 func (s *Server) Serve(l net.Listener) error {
-	pending := make(chan struct{}, maxPending)
 	var backoff time.Duration
 	for {
 		c, err := l.Accept()
@@ -70,25 +75,26 @@ func (s *Server) Serve(l net.Listener) error {
 			continue
 		}
 		backoff = 0
-		select {
-		case pending <- struct{}{}:
-			go s.handle(c, pending)
-		default:
+		done, ok := s.pending.add(c)
+		if !ok {
 			_ = c.Close()
+			continue
 		}
+		go s.handle(c, done)
 	}
 }
 
-func (s *Server) handle(c net.Conn, pending <-chan struct{}) {
+// handle serves one connection. loggedIn releases its pre-login slot.
+func (s *Server) handle(c net.Conn, loggedIn func()) {
 	defer c.Close()
 	// Without the deadline a silent client could hold a slot forever.
 	if err := c.SetDeadline(time.Now().Add(loginTimeout)); err != nil {
-		<-pending
+		loggedIn()
 		s.log.Warn("set login deadline", "from", c.RemoteAddr(), "err", err)
 		return
 	}
 	conn, chans, reqs, err := ssh.NewServerConn(c, s.config)
-	<-pending
+	loggedIn()
 	if err != nil {
 		s.log.Info("login failed", "from", c.RemoteAddr(), "err", err)
 		return

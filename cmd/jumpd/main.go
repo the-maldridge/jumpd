@@ -24,10 +24,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: jumpd -config FILE")
 		os.Exit(2)
 	}
-	if err := run(*path); err != nil {
-		slog.Error("fatal", "err", err)
-		os.Exit(1)
-	}
+	// run only returns when something has failed.
+	slog.Error("fatal", "err", run(*path))
+	os.Exit(1)
 }
 
 func run(path string) error {

@@ -70,6 +70,8 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 		conns:         map[string]int{},
 	}
 	s.config = &ssh.ServerConfig{
+		// guard.go needs ciphers that do not encrypt packet lengths.
+		Config:       ssh.Config{Ciphers: []string{ssh.CipherAES128GCM, ssh.CipherAES256GCM}},
 		MaxAuthTries: 6,
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if err := policy.Check(c.User(), key); err != nil {
@@ -118,12 +120,14 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		s.log.Warn("set login deadline", "from", c.RemoteAddr(), "err", err)
 		return
 	}
-	conn, chans, reqs, err := ssh.NewServerConn(c, s.config)
+	guarded := &guard{Conn: c}
+	conn, chans, reqs, err := ssh.NewServerConn(guarded, s.config)
 	loggedIn()
 	if err != nil {
 		s.log.Info("login failed", "from", c.RemoteAddr(), "err", err)
 		return
 	}
+	guarded.loggedIn.Store(true)
 	log := s.log.With("from", c.RemoteAddr(), "user", conn.User())
 	if err := c.SetDeadline(time.Time{}); err != nil {
 		log.Warn("clear login deadline", "err", err)

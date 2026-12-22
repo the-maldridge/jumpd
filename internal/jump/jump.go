@@ -131,10 +131,12 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 	log := s.log.With("from", c.RemoteAddr(), "user", conn.User())
 	if err := c.SetDeadline(time.Time{}); err != nil {
 		log.Warn("clear login deadline", "err", err)
+		refuse(conn, chans, reqs)
 		return
 	}
 	if !s.acquire(conn.User()) {
 		log.Warn("too many connections for user", "limit", s.maxConns)
+		refuse(conn, chans, reqs)
 		return
 	}
 	defer s.release(conn.User())
@@ -193,6 +195,17 @@ func (s *Server) keepAlive(conn ssh.Conn, gone <-chan struct{}, log *slog.Logger
 			_ = conn.Close()
 			return
 		}
+	}
+}
+
+// refuse drops a logged in connection. The library stops reading altogether,
+// and cannot be freed, if what it has queued is not consumed, so a connection
+// may never simply be abandoned.
+func refuse(conn ssh.Conn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) {
+	_ = conn.Close()
+	go ssh.DiscardRequests(reqs)
+	for nc := range chans {
+		_ = nc.Reject(ssh.Prohibited, "refused")
 	}
 }
 

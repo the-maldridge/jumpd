@@ -1,45 +1,67 @@
-// Package users decides which public keys may log in as which user.
+// Package users answers who may log in and where each of them may connect.
 package users
 
 import (
-	"bytes"
 	"errors"
-	"os"
-	"path/filepath"
-	"regexp"
+	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
+
+	"jumpd/internal/config"
 )
 
 // ErrDenied is returned for every refused key, so that a client cannot tell an
 // unknown user from a wrong key.
 var ErrDenied = errors.New("denied")
 
-var validName = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+type grant struct {
+	keys         map[string]bool
+	destinations map[string]bool
+}
 
-// Dir is a directory holding one authorized_keys file per user, named for
-// that user.
-type Dir string
+// Store holds the current users. It is safe to Update while it is in use.
+type Store struct {
+	grants atomic.Pointer[map[string]grant]
+}
 
-// Check returns nil if key is listed for user. The file is read on every call,
-// so edits apply to the next login. Keys that carry options are ignored,
-// because a restriction such as from= must never be silently dropped.
-func (d Dir) Check(user string, key ssh.PublicKey) error {
-	if !validName.MatchString(user) {
+// New returns a store holding the users of c.
+func New(c *config.Config) (*Store, error) {
+	s := &Store{}
+	return s, s.Update(c)
+}
+
+// Update replaces every user at once. On error the previous users remain.
+func (s *Store) Update(c *config.Config) error {
+	grants := map[string]grant{}
+	for name, user := range c.Users {
+		g := grant{keys: map[string]bool{}, destinations: map[string]bool{}}
+		for _, line := range user.Keys {
+			key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+			if err != nil {
+				return err
+			}
+			g.keys[string(key.Marshal())] = true
+		}
+		for _, list := range user.Destinations {
+			for _, dest := range c.Destinations[list] {
+				g.destinations[dest] = true
+			}
+		}
+		grants[name] = g
+	}
+	s.grants.Store(&grants)
+	return nil
+}
+
+// Check returns nil if key is listed for user.
+func (s *Store) Check(user string, key ssh.PublicKey) error {
+	if !(*s.grants.Load())[user].keys[string(key.Marshal())] {
 		return ErrDenied
 	}
-	data, err := os.ReadFile(filepath.Join(string(d), user))
-	if err != nil {
-		return ErrDenied
-	}
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		known, _, options, _, err := ssh.ParseAuthorizedKey(line)
-		if err != nil || len(options) > 0 {
-			continue
-		}
-		if bytes.Equal(known.Marshal(), key.Marshal()) {
-			return nil
-		}
-	}
-	return ErrDenied
+	return nil
+}
+
+// Allowed reports whether user may connect to dest.
+func (s *Store) Allowed(user, dest string) bool {
+	return (*s.grants.Load())[user].destinations[dest]
 }

@@ -1,57 +1,76 @@
 // Command jumpd is an SSH jump host: public key login and TCP forwarding to
-// listed destinations, with no shell.
+// listed destinations, with no shell. SIGHUP reloads users and destinations.
 package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
-	"strings"
+	"os/signal"
+	"syscall"
 
+	"jumpd/internal/config"
 	"jumpd/internal/hostkey"
 	"jumpd/internal/jump"
 	"jumpd/internal/users"
 )
 
 func main() {
-	listen := flag.String("listen", ":22", "address to listen on")
-	keys := flag.String("keys", "/etc/jumpd/users", "directory with one authorized_keys file per user")
-	hostKey := flag.String("hostkey", "/var/lib/jumpd/host_ed25519", "host key, created if missing")
-	allow := flag.String("allow", "", "comma separated host:port destinations; empty denies all")
+	path := flag.String("config", "", "path to the YAML config file")
 	flag.Parse()
-
-	if err := run(*listen, *keys, *hostKey, *allow); err != nil {
+	if *path == "" {
+		fmt.Fprintln(os.Stderr, "usage: jumpd -config FILE")
+		os.Exit(2)
+	}
+	if err := run(*path); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, keys, hostKey, allow string) error {
-	var allowed []string
-	for _, dest := range strings.Split(allow, ",") {
-		dest = strings.TrimSpace(dest)
-		if dest == "" {
-			continue
-		}
-		// A destination without a port would never match, so fail loudly.
-		if _, _, err := net.SplitHostPort(dest); err != nil {
-			return err
-		}
-		allowed = append(allowed, dest)
+func run(path string) error {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return err
 	}
-	if len(allowed) == 0 {
-		slog.Warn("no destinations are allowed: every forward will be refused")
+	store, err := users.New(cfg)
+	if err != nil {
+		return err
+	}
+	signer, err := hostkey.Load(cfg.HostKey)
+	if err != nil {
+		return err
 	}
 
-	signer, err := hostkey.Load(hostKey)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go reload(path, store, cfg, hup)
+
+	l, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
-	l, err := net.Listen("tcp", listen)
-	if err != nil {
-		return err
+	slog.Info("listening", "addr", l.Addr(), "users", len(cfg.Users))
+	return jump.New(signer, store, slog.Default()).Serve(l)
+}
+
+// reload applies the users and destinations of the file on each signal. A file
+// that does not load leaves the running configuration in place.
+func reload(path string, store *users.Store, running *config.Config, signals <-chan os.Signal) {
+	for range signals {
+		next, err := config.Load(path)
+		if err == nil {
+			err = store.Update(next)
+		}
+		if err != nil {
+			slog.Error("reload failed, keeping the previous configuration", "err", err)
+			continue
+		}
+		if next.Listen != running.Listen || next.HostKey != running.HostKey {
+			slog.Warn("listen and host_key changes need a restart")
+		}
+		slog.Info("reloaded", "users", len(next.Users))
 	}
-	slog.Info("listening", "addr", l.Addr(), "destinations", len(allowed))
-	return jump.New(signer, users.Dir(keys), allowed, slog.Default()).Serve(l)
 }

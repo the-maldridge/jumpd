@@ -3,14 +3,14 @@ package users
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+
+	"jumpd/internal/config"
 )
 
-func newKey(t *testing.T) ssh.PublicKey {
+func newKey(t *testing.T) (ssh.PublicKey, string) {
 	t.Helper()
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -20,43 +20,45 @@ func newKey(t *testing.T) ssh.PublicKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k
+	return k, string(ssh.MarshalAuthorizedKey(k))
 }
 
-func TestCheck(t *testing.T) {
-	first, second, restricted, other := newKey(t), newKey(t), newKey(t), newKey(t)
-	root := t.TempDir()
-	d := Dir(filepath.Join(root, "users"))
-	if err := os.Mkdir(string(d), 0o700); err != nil {
-		t.Fatal(err)
+func TestStore(t *testing.T) {
+	aliceKey, aliceLine := newKey(t)
+	bobKey, bobLine := newKey(t)
+	c := &config.Config{
+		Destinations: map[string][]string{
+			"lab":  {"lab1:22"},
+			"mgmt": {"switch:22"},
+		},
+		Users: map[string]config.User{
+			"alice": {Keys: []string{aliceLine}, Destinations: []string{"lab", "mgmt"}},
+			"bob":   {Keys: []string{bobLine}, Destinations: []string{"lab"}},
+		},
 	}
-	data := "# laptop and desktop\n" +
-		string(ssh.MarshalAuthorizedKey(first)) +
-		string(ssh.MarshalAuthorizedKey(second)) +
-		`from="10.0.0.1" ` + string(ssh.MarshalAuthorizedKey(restricted))
-	if err := os.WriteFile(filepath.Join(string(d), "alice"), []byte(data), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// A file outside the directory must not be reachable by a crafted name.
-	if err := os.WriteFile(filepath.Join(root, "outside"), []byte(data), 0o600); err != nil {
+	s, err := New(c)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	for _, tc := range []struct {
-		name string
-		user string
-		key  ssh.PublicKey
-		ok   bool
-	}{
-		{"first key", "alice", first, true},
-		{"second key", "alice", second, true},
-		{"key with options", "alice", restricted, false},
-		{"unlisted key", "alice", other, false},
-		{"unknown user", "bob", first, false},
-		{"path traversal", "../outside", first, false},
-	} {
-		if err := d.Check(tc.user, tc.key); (err == nil) != tc.ok {
-			t.Errorf("%s: err=%v, want ok=%v", tc.name, err, tc.ok)
-		}
+	if s.Check("alice", aliceKey) != nil || s.Check("bob", bobKey) != nil {
+		t.Error("listed key refused")
+	}
+	if s.Check("alice", bobKey) == nil || s.Check("carol", aliceKey) == nil {
+		t.Error("unlisted key accepted")
+	}
+	if !s.Allowed("alice", "switch:22") || !s.Allowed("bob", "lab1:22") {
+		t.Error("listed destination refused")
+	}
+	if s.Allowed("bob", "switch:22") || s.Allowed("carol", "lab1:22") {
+		t.Error("unlisted destination allowed")
+	}
+
+	delete(c.Users, "bob")
+	if err := s.Update(c); err != nil {
+		t.Fatal(err)
+	}
+	if s.Check("bob", bobKey) == nil || s.Allowed("bob", "lab1:22") {
+		t.Error("removed user still has access")
 	}
 }

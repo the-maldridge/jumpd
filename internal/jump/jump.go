@@ -1,5 +1,5 @@
-// Package jump serves SSH connections that may only forward TCP to a fixed set
-// of destinations, which is what `ssh -J` needs and no more.
+// Package jump serves SSH connections that may only forward TCP to listed
+// destinations, which is what `ssh -J` needs and no more.
 package jump
 
 import (
@@ -19,29 +19,28 @@ const (
 	maxPending = 32
 )
 
-// Authorizer decides whether a public key may log in as a user.
-type Authorizer interface {
+// Policy decides who may log in and where they may connect.
+type Policy interface {
+	// Check returns nil if key may log in as user.
 	Check(user string, key ssh.PublicKey) error
+	// Allowed reports whether user may connect to the host:port dest.
+	Allowed(user, dest string) bool
 }
 
 // Server is a jump host.
 type Server struct {
-	config  *ssh.ServerConfig
-	allowed map[string]bool
-	log     *slog.Logger
+	config *ssh.ServerConfig
+	policy Policy
+	log    *slog.Logger
 }
 
-// New returns a server that forwards only to the host:port strings in allowed,
-// matched exactly as the client asks for them. An empty list denies everything.
-func New(hostKey ssh.Signer, auth Authorizer, allowed []string, log *slog.Logger) *Server {
-	s := &Server{allowed: map[string]bool{}, log: log}
-	for _, dest := range allowed {
-		s.allowed[dest] = true
-	}
+// New returns a server that admits and forwards only as policy allows.
+func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
+	s := &Server{policy: policy, log: log}
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 6,
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			if err := auth.Check(c.User(), key); err != nil {
+			if err := policy.Check(c.User(), key); err != nil {
 				return nil, err
 			}
 			// Carried on the connection, since the callback also runs for
@@ -91,12 +90,12 @@ func (s *Server) handle(c net.Conn, pending <-chan struct{}) {
 			nc.Reject(ssh.Prohibited, "forwarding only")
 			continue
 		}
-		go s.forward(nc, log)
+		go s.forward(conn.User(), nc, log)
 	}
 }
 
 // forward serves one direct-tcpip channel (RFC 4254 section 7.2).
-func (s *Server) forward(nc ssh.NewChannel, log *slog.Logger) {
+func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 	var req struct {
 		Host       string
 		Port       uint32
@@ -108,7 +107,7 @@ func (s *Server) forward(nc ssh.NewChannel, log *slog.Logger) {
 		return
 	}
 	dest := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
-	if !s.allowed[dest] {
+	if !s.policy.Allowed(user, dest) {
 		log.Info("destination refused", "dest", dest)
 		nc.Reject(ssh.Prohibited, "destination not allowed")
 		return

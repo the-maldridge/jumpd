@@ -26,7 +26,14 @@ func newSigner(t *testing.T) ssh.Signer {
 	return s
 }
 
-type oneUser struct{ key ssh.PublicKey }
+type oneUser struct {
+	key  ssh.PublicKey
+	dest string
+}
+
+func (o oneUser) Allowed(user, dest string) bool {
+	return user == "alice" && dest == o.dest
+}
 
 func (o oneUser) Check(user string, key ssh.PublicKey) error {
 	if user == "alice" && bytes.Equal(key.Marshal(), o.key.Marshal()) {
@@ -63,9 +70,9 @@ func target(t *testing.T) string {
 	return l.Addr().String()
 }
 
-func start(t *testing.T, user ssh.Signer, allowed ...string) string {
+func start(t *testing.T, user ssh.Signer, allowed string) string {
 	l := listen(t)
-	s := New(newSigner(t), oneUser{user.PublicKey()}, allowed, slog.New(slog.DiscardHandler))
+	s := New(newSigner(t), oneUser{user.PublicKey(), allowed}, slog.New(slog.DiscardHandler))
 	go s.Serve(l)
 	return l.Addr().String()
 }
@@ -113,7 +120,7 @@ func TestForwarding(t *testing.T) {
 
 func TestLoginRefused(t *testing.T) {
 	key := newSigner(t)
-	addr := start(t, key)
+	addr := start(t, key, "")
 	if c, err := dial(addr, "alice", newSigner(t)); err == nil {
 		c.Close()
 		t.Error("wrong key logged in")

@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"strconv"
 
 	"github.com/goccy/go-yaml"
 	"golang.org/x/crypto/ssh"
@@ -67,7 +68,10 @@ func Load(path string) (*Config, error) {
 func (c *Config) validate() error {
 	for list, dests := range c.Destinations {
 		for _, dest := range dests {
-			if host, port, err := net.SplitHostPort(dest); err != nil || host == "" || port == "" {
+			host, port, err := net.SplitHostPort(dest)
+			// Clients send a number, so a named port would never match.
+			n, perr := strconv.ParseUint(port, 10, 16)
+			if err != nil || host == "" || perr != nil || n == 0 {
 				return fmt.Errorf("destination list %q: %q is not host:port", list, dest)
 			}
 		}
@@ -77,9 +81,14 @@ func (c *Config) validate() error {
 			return fmt.Errorf("user %q: invalid name", name)
 		}
 		for i, line := range user.Keys {
-			_, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
+			key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
 			if err != nil {
 				return fmt.Errorf("user %q: key %d: %w", name, i+1, err)
+			}
+			// Keys are matched byte for byte, which would ignore a
+			// certificate's expiry and principals.
+			if _, ok := key.(*ssh.Certificate); ok {
+				return fmt.Errorf("user %q: key %d: certificates are not supported", name, i+1)
 			}
 			// Restrictions such as from= are not implemented, and must
 			// not be silently dropped.

@@ -1,9 +1,14 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f test"
@@ -48,9 +53,33 @@ func TestLoadRejects(t *testing.T) {
 		"missing list":     "users:\n  a: {destinations: [nope]}",
 		"missing port":     "destinations:\n  lab: [lab1]",
 		"empty host":       "destinations:\n  lab: [':22']",
+		"port too large":   "destinations:\n  lab: ['lab1:99999']",
+		"port zero":        "destinations:\n  lab: ['lab1:0']",
+		"port name":        "destinations:\n  lab: ['lab1:ssh']",
 	} {
 		if _, err := load(t, data); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// A certificate would be matched as an opaque key, ignoring its expiry and
+// principals.
+func TestLoadRejectsCertificates(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{"a"}}
+	if err := cert.SignCert(rand.Reader, signer); err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+	if _, err := load(t, "users:\n  a: {keys: ['"+line+"']}"); err == nil {
+		t.Error("certificate accepted as a key")
 	}
 }

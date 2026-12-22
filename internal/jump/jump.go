@@ -64,22 +64,30 @@ func (s *Server) Serve(l net.Listener) error {
 		case pending <- struct{}{}:
 			go s.handle(c, pending)
 		default:
-			c.Close()
+			_ = c.Close()
 		}
 	}
 }
 
 func (s *Server) handle(c net.Conn, pending <-chan struct{}) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(loginTimeout))
+	// Without the deadline a silent client could hold a slot forever.
+	if err := c.SetDeadline(time.Now().Add(loginTimeout)); err != nil {
+		<-pending
+		s.log.Warn("set login deadline", "from", c.RemoteAddr(), "err", err)
+		return
+	}
 	conn, chans, reqs, err := ssh.NewServerConn(c, s.config)
 	<-pending
 	if err != nil {
 		s.log.Info("login failed", "from", c.RemoteAddr(), "err", err)
 		return
 	}
-	c.SetDeadline(time.Time{})
 	log := s.log.With("from", c.RemoteAddr(), "user", conn.User())
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		log.Warn("clear login deadline", "err", err)
+		return
+	}
 	log.Info("login", "key", conn.Permissions.Extensions["fp"])
 
 	// Discarding global requests refuses remote (-R) forwarding.
@@ -87,7 +95,7 @@ func (s *Server) handle(c net.Conn, pending <-chan struct{}) {
 	for nc := range chans {
 		// Refusing every other channel type rules out shells, exec and sftp.
 		if nc.ChannelType() != "direct-tcpip" {
-			nc.Reject(ssh.Prohibited, "forwarding only")
+			_ = nc.Reject(ssh.Prohibited, "forwarding only")
 			continue
 		}
 		go s.forward(conn.User(), nc, log)
@@ -103,19 +111,19 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 		OriginPort uint32
 	}
 	if err := ssh.Unmarshal(nc.ExtraData(), &req); err != nil {
-		nc.Reject(ssh.ConnectionFailed, "bad request")
+		_ = nc.Reject(ssh.ConnectionFailed, "bad request")
 		return
 	}
 	dest := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
 	if !s.policy.Allowed(user, dest) {
 		log.Info("destination refused", "dest", dest)
-		nc.Reject(ssh.Prohibited, "destination not allowed")
+		_ = nc.Reject(ssh.Prohibited, "destination not allowed")
 		return
 	}
 	conn, err := net.DialTimeout("tcp", dest, dialTimeout)
 	if err != nil {
 		log.Warn("connect failed", "dest", dest, "err", err)
-		nc.Reject(ssh.ConnectionFailed, "connect failed")
+		_ = nc.Reject(ssh.ConnectionFailed, "connect failed")
 		return
 	}
 	defer conn.Close()
@@ -130,13 +138,15 @@ func (s *Server) forward(user string, nc ssh.NewChannel, log *slog.Logger) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		io.Copy(conn, ch)
+		// Copy and close errors are how either side hanging up looks, so
+		// there is nothing to do about them.
+		_, _ = io.Copy(conn, ch)
 		if tcp, ok := conn.(*net.TCPConn); ok {
-			tcp.CloseWrite()
+			_ = tcp.CloseWrite()
 		}
 	}()
-	io.Copy(ch, conn)
-	ch.CloseWrite()
-	ch.Close()
+	_, _ = io.Copy(ch, conn)
+	_ = ch.CloseWrite()
+	_ = ch.Close()
 	<-done
 }

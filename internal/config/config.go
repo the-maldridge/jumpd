@@ -47,7 +47,7 @@ type User struct {
 
 // Load reads and validates the file at path. Unknown keys are errors.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- path is from the command line
 	if err != nil {
 		return nil, err
 	}

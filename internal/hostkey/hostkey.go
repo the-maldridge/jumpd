@@ -16,7 +16,7 @@ import (
 // the file does not exist. Any other read error is returned rather than
 // replacing the key, because clients pin it.
 func Load(path string) (ssh.Signer, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- path is from the operator's config
 	if errors.Is(err, fs.ErrNotExist) {
 		data, err = create(path)
 	}
@@ -36,13 +36,12 @@ func create(path string) ([]byte, error) {
 		return nil, err
 	}
 	data := pem.EncodeToMemory(block)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- as in Load
 	if err != nil {
 		return nil, err
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return nil, err
+		return nil, errors.Join(err, f.Close())
 	}
 	return data, f.Close()
 }

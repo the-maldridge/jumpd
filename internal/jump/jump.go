@@ -54,8 +54,9 @@ type Server struct {
 	aliveInterval time.Duration
 	aliveTimeout  time.Duration
 
-	mu    sync.Mutex
-	conns map[string]int // logged in connections by user
+	mu       sync.Mutex
+	conns    map[string]int // logged in connections by user
+	sessions map[*session]struct{}
 }
 
 // New returns a server that admits and forwards only as policy allows.
@@ -69,6 +70,7 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 		aliveInterval: aliveInterval,
 		aliveTimeout:  aliveTimeout,
 		conns:         map[string]int{},
+		sessions:      map[*session]struct{}{},
 	}
 	s.config = &ssh.ServerConfig{
 		// guard.go needs ciphers that do not encrypt packet lengths.
@@ -80,7 +82,7 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 			}
 			// Carried on the connection, since the callback also runs for
 			// keys the client offers but never proves it holds.
-			return &ssh.Permissions{Extensions: map[string]string{"fp": ssh.FingerprintSHA256(key)}}, nil
+			return &ssh.Permissions{Extensions: map[string]string{"key": string(key.Marshal())}}, nil
 		},
 	}
 	s.config.AddHostKey(hostKey)
@@ -141,7 +143,20 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		return
 	}
 	defer s.release(conn.User())
-	log.Info("login", "key", conn.Permissions.Extensions["fp"])
+	key, err := ssh.ParsePublicKey([]byte(conn.Permissions.Extensions["key"]))
+	if err != nil {
+		log.Error("read back the login key", "err", err)
+		refuse(conn, chans, reqs)
+		return
+	}
+	sess := &session{user: conn.User(), key: key, conn: conn, forwards: map[*forward]struct{}{}}
+	defer s.track(sess)()
+	// The key may have been revoked while the login was in progress.
+	if s.policy.Check(sess.user, sess.key) != nil {
+		refuse(conn, chans, reqs)
+		return
+	}
+	log.Info("login", "key", ssh.FingerprintSHA256(key))
 
 	// Discarding global requests refuses remote (-R) forwarding.
 	go ssh.DiscardRequests(reqs)
@@ -165,7 +180,7 @@ func (s *Server) handle(c net.Conn, loggedIn func()) {
 		case forwards <- struct{}{}:
 			running.Go(func() {
 				defer func() { <-forwards }()
-				s.forward(ctx, conn.User(), nc, log)
+				s.forward(ctx, sess, nc, log)
 			})
 		default:
 			_ = nc.Reject(ssh.ResourceShortage, "too many forwards")
@@ -243,7 +258,7 @@ func clip(s string) string {
 }
 
 // forward serves one direct-tcpip channel (RFC 4254 section 7.2).
-func (s *Server) forward(ctx context.Context, user string, nc ssh.NewChannel, log *slog.Logger) {
+func (s *Server) forward(ctx context.Context, sess *session, nc ssh.NewChannel, log *slog.Logger) {
 	var req struct {
 		Host       string
 		Port       uint32
@@ -255,7 +270,7 @@ func (s *Server) forward(ctx context.Context, user string, nc ssh.NewChannel, lo
 		return
 	}
 	dest := net.JoinHostPort(req.Host, strconv.FormatUint(uint64(req.Port), 10))
-	if !s.policy.Allowed(user, dest) {
+	if !s.policy.Allowed(sess.user, dest) {
 		log.Info("destination refused", "dest", clip(dest))
 		_ = nc.Reject(ssh.Prohibited, "destination not allowed")
 		return
@@ -276,6 +291,14 @@ func (s *Server) forward(ctx context.Context, user string, nc ssh.NewChannel, lo
 	// Nothing reads extended data on a forward, but the library would hold
 	// on to it until something did.
 	go func() { _, _ = io.Copy(io.Discard, ch.Stderr()) }()
+	defer s.trackForward(sess, &forward{dest: dest, close: func() {
+		_ = conn.Close()
+		_ = ch.Close()
+	}})()
+	// The destination may have been revoked while it was being dialled.
+	if !s.policy.Allowed(sess.user, dest) {
+		return
+	}
 	log.Info("forwarding", "dest", dest)
 
 	done := make(chan struct{})

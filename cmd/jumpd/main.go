@@ -1,5 +1,6 @@
 // Command jumpd is an SSH jump host: public key login and TCP forwarding to
-// listed destinations, with no shell. SIGHUP reloads users and destinations.
+// listed destinations, with no shell. SIGHUP reloads users and destinations,
+// and closes connections and forwards that are no longer permitted.
 package main
 
 import (
@@ -43,21 +44,22 @@ func run(path string) error {
 		return err
 	}
 
+	srv := jump.New(signer, store, slog.Default())
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
-	go reload(path, store, cfg, hup)
+	go reload(path, store, srv, cfg, hup)
 
 	l, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
 	slog.Info("listening", "addr", l.Addr(), "users", len(cfg.Users))
-	return jump.New(signer, store, slog.Default()).Serve(l)
+	return srv.Serve(l)
 }
 
 // reload applies the users and destinations of the file on each signal. A file
 // that does not load leaves the running configuration in place.
-func reload(path string, store *users.Store, running *config.Config, signals <-chan os.Signal) {
+func reload(path string, store *users.Store, srv *jump.Server, running *config.Config, signals <-chan os.Signal) {
 	for range signals {
 		next, err := config.Load(path)
 		if err == nil {
@@ -67,6 +69,7 @@ func reload(path string, store *users.Store, running *config.Config, signals <-c
 			slog.Error("reload failed, keeping the previous configuration", "err", err)
 			continue
 		}
+		srv.Recheck()
 		if next.Listen != running.Listen || next.HostKey != running.HostKey {
 			slog.Warn("listen and host_key changes need a restart")
 		}

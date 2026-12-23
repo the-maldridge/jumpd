@@ -1,0 +1,81 @@
+name: release
+
+# Pushing a tag like v1.2.3 publishes a multi-arch image to GHCR and a
+# GitHub release carrying the same static binaries the image contains.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # v1.2.3 gets 1.2.3, 1.2, 1 and latest. A prerelease like
+      # v1.2.3-rc1 gets only its own tag, and never moves latest.
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+          flavor: latest=auto
+
+      # Exported ahead of the push, from the build the image is made of,
+      # so that a failure here publishes nothing.
+      - name: Export the binaries
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: bin
+          platforms: linux/amd64,linux/arm64
+          outputs: type=local,dest=bin
+          cache-from: type=gha
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            cp "bin/linux_$arch/jumpd" "dist/jumpd-linux-$arch"
+          done
+          cd dist
+          sha256sum jumpd-linux-* > SHA256SUMS
+          flags=
+          case "$TAG" in *-*) flags=--prerelease ;; esac
+          gh release create "$TAG" $flags --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "$TAG" \
+            jumpd-linux-* SHA256SUMS

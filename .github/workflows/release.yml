@@ -45,7 +45,7 @@ jobs:
       # Exported ahead of the push, from the build the image is made of,
       # so that a failure here publishes nothing.
       - name: Export the binaries
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: bin
@@ -54,7 +54,7 @@ jobs:
           cache-from: type=gha
 
       - name: Build and push the image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64

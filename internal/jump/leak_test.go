@@ -138,13 +138,16 @@ func repeat(m []byte, n int) [][]byte {
 // guard is removed while the library still leaks.
 func TestNoLeakFromFailedLogin(t *testing.T) {
 	addr := start(t, newSigner(t), "")
-	eventually(t, "earlier connections to end", func() bool { return readLoops() == 0 })
+	// Compare with what is already running: on a repeated run that includes
+	// what TestNoLeakFromBrokenSession leaked.
+	time.Sleep(500 * time.Millisecond)
+	before := readLoops()
 	for range 5 {
 		rawClient(t, addr, func([]byte) [][][]byte {
 			return [][][]byte{repeat(str([]byte{5}, []byte("x")), 40)}
 		})
 	}
-	eventually(t, "the connection readers to exit", func() bool { return readLoops() == 0 })
+	eventually(t, "the connection readers to exit", func() bool { return readLoops() <= before })
 }
 
 // After login: a protocol error stops the library consuming packets.

@@ -30,16 +30,16 @@ jobs:
       - name: Image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      # v1.2.3 gets 1.2.3, 1.2, 1 and latest. A prerelease like
+      # v1.2.3 gets v1.2.3, v1.2, v1 and latest. A prerelease like
       # v1.2.3-rc1 gets only its own tag, and never moves latest.
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
           flavor: latest=auto
 
       # Exported ahead of the push, from the build the image is made of,

@@ -87,7 +87,14 @@ A client may offer up to 11 unlisted keys before the right one and still log in.
 
 ### 3. Version and key exchange — library
 
-jumpd supplies the host key and the cipher list. Everything else is the library's default, including the key exchange algorithms, among them `mlkem768x25519-sha256` and also `diffie-hellman-group14-sha1`. See [open questions](#open-questions).
+jumpd supplies the host key and narrows what may be negotiated:
+
+* **Ciphers:** AES-GCM only, for the guard.
+* **Key exchange:** the library's default list, less what the library calls insecure, which removes `diffie-hellman-group14-sha1`.
+* **User signatures:** the library's supported list, which leaves out `ssh-rsa` (SHA-1). RSA keys still work with SHA-256 or SHA-512.
+* **Host key:** an RSA key supplied by the operator signs only with SHA-256 or SHA-512.
+
+Both lists are derived from the library's rather than copied, so an upgrade that adds an algorithm or condemns one takes effect. MACs are left at the default, which includes SHA-1; AES-GCM does not use them.
 
 `hostkey.Load` (jumpd) reads the key file, or creates an ed25519 key if there is none. It never replaces a file that exists.
 
@@ -100,8 +107,11 @@ jumpd configures one method, public key. There is no password, keyboard-interact
 | Read the request, check the key algorithm is accepted | library |
 | Ask whether this key may log in as this user | library calls jumpd's `PublicKeyCallback` |
 | Answer from the current configuration | jumpd, `users.Store.Check` |
+| Check the signature algorithm is accepted | library, against jumpd's list |
 | Verify the signature over the session ID | library |
 | Count failures, disconnect after 6 | library (`MaxAuthTries`) |
+
+A signature that does not verify ends the connection.
 
 **The callback does not mean the client is authenticated.** It runs when a client merely asks whether a public key would be accepted, and public keys are not secret. So the callback changes no state. It returns the key inside `Permissions`, and jumpd reads it back only from a connection that completed authentication.
 
@@ -154,9 +164,9 @@ If any of these changes in an x/crypto upgrade, jumpd could be wrong without fai
 
 | Assumption | If it were false | Checked by |
 |---|---|---|
-| A signature is verified before `NewServerConn` succeeds | anyone knowing a public key could log in | **no jumpd test**; relies on the library's |
-| Nothing but public key is accepted when only that callback is set | another way in | **no jumpd test** |
-| `PublicKeyCallback`'s `Permissions` belong to the key that authenticated | revocation could check the wrong key | `TestRecheck`, for the single key case only |
+| A signature is verified before `NewServerConn` succeeds | anyone knowing a public key could log in | `TestSignatureRequired` |
+| Nothing but public key is accepted when only that callback is set | another way in | `TestOnlyPublicKeys` |
+| `PublicKeyCallback`'s `Permissions` belong to the key that authenticated | revocation could check the wrong key | `TestRecheckUsesAuthenticatedKey` |
 | Channels are only delivered after authentication | forwarding without login | `TestLoginRefused`, indirectly |
 | Global requests answered with failure do not open listeners | remote forwarding | `TestForwarding` |
 | The connection reader queues 16 packets | the guard's limit is wrong | `TestNoLeakFromFailedLogin` |
@@ -164,6 +174,7 @@ If any of these changes in an x/crypto upgrade, jumpd could be wrong without fai
 | AES-GCM sends lengths in the clear | the guard loses count | `TestNoLeakFromFailedLogin` |
 | A channel's request stream ends when the channel closes | destinations held open | `TestClosedChannelReleasesForward` |
 | Reading stderr returns window to the sender | memory held per channel | `TestExtendedDataIsDiscarded` |
+| The insecure algorithm list names what is weak | a weak algorithm is offered | `TestOldKeyExchangeRefused`, `TestSHA1SignatureRefused` |
 | Packets are at most 256 KiB | larger memory use per connection | not tested |
 
 ## Custom code, by file
@@ -188,11 +199,6 @@ If any of these changes in an x/crypto upgrade, jumpd could be wrong without fai
 * **The container runs as root**, so that it can listen on port 22.
 
 Running the container with a memory limit and automatic restart contains the first and third.
-
-## Open questions
-
-* The library's defaults still offer `diffie-hellman-group14-sha1`, and accept `ssh-rsa` (SHA-1) user signatures. Current clients need neither. Restricting both would be a small change in `jump.New`.
-* The first two rows of the assumptions table deserve tests of jumpd's own, since everything rests on them.
 
 ## When upgrading
 

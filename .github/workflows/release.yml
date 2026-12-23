@@ -33,7 +33,7 @@ jobs:
       # v1.2.3 gets 1.2.3, 1.2, 1 and latest. A prerelease like
       # v1.2.3-rc1 gets only its own tag, and never moves latest.
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |

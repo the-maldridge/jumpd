@@ -44,8 +44,9 @@ func readPacket(r *bufio.Reader) []byte {
 
 // rawClient does a real curve25519 and aes128-gcm key exchange and then sends
 // the batches of messages built from the session id, each in a single write with
-// a pause in place of reading replies, and hangs up. The library's own client cannot misbehave like this.
-func rawClient(t *testing.T, addr string, messages func(session []byte) [][][]byte) {
+// a pause in place of reading replies, and hangs up. preamble is sent ahead of
+// the version line. The library's own client cannot misbehave like this.
+func rawClient(t *testing.T, addr, preamble string, messages func(session []byte) [][][]byte) {
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +54,7 @@ func rawClient(t *testing.T, addr string, messages func(session []byte) [][][]by
 	defer c.Close()
 	r := bufio.NewReader(c)
 	vc := "SSH-2.0-poc"
-	io.WriteString(c, vc+"\r\n")
+	io.WriteString(c, preamble+vc+"\r\n")
 	vs, _ := r.ReadString('\n')
 	vs = strings.TrimRight(vs, "\r\n")
 
@@ -70,6 +71,9 @@ func rawClient(t *testing.T, addr string, messages func(session []byte) [][][]by
 	qc := priv.PublicKey().Bytes()
 	c.Write(frame(str([]byte{30}, qc), 8, 0))
 	reply := readPacket(r)
+	if len(reply) == 0 && preamble != "" {
+		return // the server refused it
+	}
 	if len(reply) == 0 || reply[0] != 31 {
 		t.Fatalf("no kex reply: %v", reply)
 	}
@@ -143,7 +147,21 @@ func TestNoLeakFromFailedLogin(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	before := readLoops()
 	for range 5 {
-		rawClient(t, addr, func([]byte) [][][]byte {
+		rawClient(t, addr, "", func([]byte) [][][]byte {
+			return [][][]byte{repeat(str([]byte{5}, []byte("x")), 40)}
+		})
+	}
+	eventually(t, "the connection readers to exit", func() bool { return readLoops() <= before })
+}
+
+// The library skips lines ahead of the version line. A guard that took one of
+// them for the version line would lose count of everything after it.
+func TestNoLeakBehindPreamble(t *testing.T) {
+	addr := start(t, newSigner(t), "")
+	time.Sleep(500 * time.Millisecond)
+	before := readLoops()
+	for range 5 {
+		rawClient(t, addr, "hello\r\n", func([]byte) [][][]byte {
 			return [][][]byte{repeat(str([]byte{5}, []byte("x")), 40)}
 		})
 	}
@@ -155,7 +173,7 @@ func TestNoLeakFromBrokenSession(t *testing.T) {
 	key := newSigner(t)
 	addr := start(t, key, "")
 	for range 5 {
-		rawClient(t, addr, func(session []byte) [][][]byte {
+		rawClient(t, addr, "", func(session []byte) [][][]byte {
 			blob := key.PublicKey().Marshal()
 			auth := str([]byte{50}, []byte("alice"))
 			auth = str(str(auth, []byte("ssh-connection")), []byte("publickey"))

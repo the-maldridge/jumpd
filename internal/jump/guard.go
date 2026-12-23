@@ -21,7 +21,15 @@ const (
 	gcmTagSize = 16
 )
 
-var errTooManyPackets = errors.New("too many packets before login")
+// A client must open with its version line. The library also skips any lines
+// ahead of it, which RFC 4253 only allows servers to send; accepting them here
+// would give the two parsers room to disagree about where packets start.
+const versionPrefix = "SSH-"
+
+var (
+	errTooManyPackets = errors.New("too many packets before login")
+	errPreamble       = errors.New("data before the version line")
+)
 
 // guard follows the packet framing of what a client sends until it has logged
 // in. It relies on lengths being sent in the clear, which holds for the key
@@ -31,6 +39,7 @@ type guard struct {
 	loggedIn atomic.Bool
 
 	banner    bool    // the version line has passed
+	prefix    int     // bytes of versionPrefix seen
 	encrypted bool    // the client has sent NEWKEYS
 	packets   int     // packets begun since then
 	header    [6]byte // length, padding length, message type
@@ -51,6 +60,12 @@ func (g *guard) Read(p []byte) (int, error) {
 func (g *guard) follow(b []byte) error {
 	for len(b) > 0 {
 		if !g.banner {
+			if g.prefix < len(versionPrefix) {
+				if b[0] != versionPrefix[g.prefix] {
+					return errPreamble
+				}
+				g.prefix++
+			}
 			g.banner = b[0] == '\n'
 			b = b[1:]
 			continue

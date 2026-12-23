@@ -14,7 +14,8 @@ import (
 
 // Load reads the private key at path, first creating an ed25519 key there if
 // the file does not exist. Any other read error is returned rather than
-// replacing the key, because clients pin it.
+// replacing the key, because clients pin it. An RSA key is never used to sign
+// with SHA-1.
 func Load(path string) (ssh.Signer, error) {
 	data, err := os.ReadFile(path) // #nosec G304 -- path is from the operator's config
 	if errors.Is(err, fs.ErrNotExist) {
@@ -23,7 +24,18 @@ func Load(path string) (ssh.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ssh.ParsePrivateKey(data)
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return nil, err
+	}
+	if signer.PublicKey().Type() != ssh.KeyAlgoRSA {
+		return signer, nil
+	}
+	algorithmSigner, ok := signer.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, errors.New("RSA host key cannot choose its signature algorithm")
+	}
+	return ssh.NewSignerWithAlgorithms(algorithmSigner, []string{ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSASHA512})
 }
 
 func create(path string) ([]byte, error) {

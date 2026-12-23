@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -73,9 +74,14 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 		sessions:      map[*session]struct{}{},
 	}
 	s.config = &ssh.ServerConfig{
-		// guard.go needs ciphers that do not encrypt packet lengths.
-		Config:       ssh.Config{Ciphers: []string{ssh.CipherAES128GCM, ssh.CipherAES256GCM}},
-		MaxAuthTries: 6,
+		Config: ssh.Config{
+			// guard.go needs ciphers that do not encrypt packet lengths.
+			Ciphers:      []string{ssh.CipherAES128GCM, ssh.CipherAES256GCM},
+			KeyExchanges: keyExchanges(),
+		},
+		// The supported set leaves out ssh-rsa, which signs with SHA-1.
+		PublicKeyAuthAlgorithms: ssh.SupportedAlgorithms().PublicKeyAuths,
+		MaxAuthTries:            6,
 		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 			if err := policy.Check(c.User(), key); err != nil {
 				return nil, err
@@ -87,6 +93,17 @@ func New(hostKey ssh.Signer, policy Policy, log *slog.Logger) *Server {
 	}
 	s.config.AddHostKey(hostKey)
 	return s
+}
+
+// keyExchanges is the library's default list without what it considers
+// insecure, so that it keeps up with the library in both directions.
+func keyExchanges() []string {
+	var c ssh.Config
+	c.SetDefaults()
+	insecure := ssh.InsecureAlgorithms().KeyExchanges
+	return slices.DeleteFunc(slices.Clone(c.KeyExchanges), func(k string) bool {
+		return slices.Contains(insecure, k)
+	})
 }
 
 // Serve accepts connections until l is closed. Other errors, such as running

@@ -2,9 +2,15 @@ package hostkey
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/pem"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
 
 func TestLoadCreatesThenReuses(t *testing.T) {
@@ -39,5 +45,28 @@ func TestLoadKeepsBadFile(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(path); string(data) != "garbage" {
 		t.Fatal("existing file was overwritten")
+	}
+}
+
+func TestLoadRSAWithoutSHA1(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "host")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi, ok := signer.(ssh.MultiAlgorithmSigner)
+	if !ok || slices.Contains(multi.Algorithms(), ssh.KeyAlgoRSA) {
+		t.Fatal("an RSA host key would be offered with SHA-1 signatures")
 	}
 }
